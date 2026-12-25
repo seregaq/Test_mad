@@ -1,0 +1,111 @@
+name: wallet-demo
+x-python: &python
+  build: .
+  restart: unless-stopped
+x-store: &store
+  DB_SCHEMA: store
+  DATABASE_URL: postgresql+psycopg://store_user:${STORE_PASSWORD:-shop_local_demo}@postgres/store_db
+  OPERATOR_URL: http://operator:8001
+  WEBHOOK_SECRET: ${WEBHOOK_SECRET:-local-demo-hook-key-change-before-use}
+  SCAN_INTERVAL: ${SCAN_INTERVAL:-15}
+  LEASE_SECONDS: ${LEASE_SECONDS:-30}
+x-provider: &provider
+  DB_SCHEMA: provider
+  DATABASE_URL: postgresql+psycopg://provider_user:${PROVIDER_PASSWORD:-mock_local_demo}@postgres/provider_db
+  WEBHOOK_SECRET: ${WEBHOOK_SECRET:-local-demo-hook-key-change-before-use}
+  WEBHOOK_URL: http://api:8000/api/webhooks/payments
+x-health: &health
+  interval: 3s
+  timeout: 3s
+  retries: 25
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pg_local_demo}
+      STORE_PASSWORD: ${STORE_PASSWORD:-shop_local_demo}
+      PROVIDER_PASSWORD: ${PROVIDER_PASSWORD:-mock_local_demo}
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./sql/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    healthcheck:
+      <<: *health
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+    restart: unless-stopped
+  migrate:
+    build: .
+    environment: *store
+    depends_on:
+      postgres: {condition: service_healthy}
+    command: alembic upgrade head
+  migrate-provider:
+    build: .
+    environment: *provider
+    depends_on:
+      postgres: {condition: service_healthy}
+    command: alembic upgrade head
+  operator:
+    <<: *python
+    environment: *provider
+    depends_on:
+      migrate-provider: {condition: service_completed_successfully}
+    command: uvicorn app.operator:app --host 0.0.0.0 --port 8001
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/mock/health')"]
+  delivery:
+    <<: *python
+    environment: *provider
+    depends_on:
+      operator: {condition: service_healthy}
+    command: python -m app.operator
+  api:
+    <<: *python
+    environment:
+      <<: *store
+      FEE_BPS: ${FEE_BPS:-0}
+      SEED_DEMO: ${SEED_DEMO:-true}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@example.com}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-Admin123!}
+      DEMO_EMAIL: ${DEMO_EMAIL:-demo@example.com}
+      DEMO_PASSWORD: ${DEMO_PASSWORD:-Demo123!}
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    command: uvicorn app.api:app --host 0.0.0.0 --port 8000
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+  worker:
+    <<: *python
+    environment: *store
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      operator: {condition: service_healthy}
+    command: python -m app.worker
+  scheduler:
+    <<: *python
+    environment: *store
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      operator: {condition: service_healthy}
+    command: python -m app.scheduler
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PORT:-8080}:80"
+    depends_on:
+      api: {condition: service_healthy}
+      operator: {condition: service_healthy}
+  tests:
+    profiles: [test]
+    build: ./tests
+    environment:
+      BASE_URL: http://frontend
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@example.com}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-Admin123!}
+      TEST_DELAY: ${TEST_DELAY:-24}
+    depends_on:
+      frontend: {condition: service_started}
+volumes:
+  pgdata:

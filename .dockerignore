@@ -1,0 +1,6 @@
+.env
+frontend/
+tests/
+.git/
+**/__pycache__/
+screens/
