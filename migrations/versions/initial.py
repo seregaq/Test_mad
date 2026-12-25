@@ -13,7 +13,7 @@ down_revision = None
 def upgrade():
     ddl = (Path(__file__).resolve().parents[2] / "sql" / f"{schema}.sql").read_text()
     # Alembic owns the transaction. Preserve schema-local search_path in the original SQL.
-    ddl = ddl.split("BEGIN;", 1)[1].rsplit("COMMIT;", 1)[0]
+    ddl = ddl.split("BEGIN;", 1)[1].split("-- revision: 0002", 1)[0]
     op.get_bind().exec_driver_sql(ddl, execution_options={"no_parameters": True})
 
 

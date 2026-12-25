@@ -243,4 +243,59 @@ CREATE UNIQUE INDEX job_refund ON jobs(refund_id) WHERE refund_id IS NOT NULL;
 CREATE UNIQUE INDEX job_payment ON jobs(payment_id,kind) WHERE payment_id IS NOT NULL;
 CREATE INDEX jobs_ready ON jobs(available_at,id) WHERE status IN ('pending','retry');
 CREATE INDEX jobs_expired ON jobs(lease_until,id) WHERE status='processing';
+
+-- revision: 0002
+SET LOCAL search_path = store, pg_catalog;
+
+CREATE TABLE reconciliation_checkpoints (
+    provider_name text PRIMARY KEY,
+    last_cursor bigint NOT NULL CHECK (last_cursor >= 0),
+    updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+ALTER TABLE reconciliation_runs ADD COLUMN mode text NOT NULL DEFAULT 'full'
+    CHECK (mode IN ('incremental','stuck','full'));
+DROP INDEX one_scan;
+CREATE UNIQUE INDEX one_scan ON reconciliation_runs(mode) WHERE status='running';
+CREATE INDEX runs_schedule ON reconciliation_runs(mode, scan_finished_at DESC)
+    WHERE scan_finished_at IS NOT NULL;
+CREATE INDEX payments_waiting ON payments(created_at,id) WHERE status IN ('created','pending');
+
+ALTER TABLE reconciliation_items
+    DROP CONSTRAINT reconciliation_items_resolution_check,
+    ADD COLUMN repair_item_id uuid REFERENCES reconciliation_items(id),
+    ADD CHECK (resolution IN ('open','recovered','cancelled','refund_started','aligned',
+                              'already_resolved','already_processing','error','review')),
+    ADD CHECK ((resolution='already_processing') = (repair_item_id IS NOT NULL)),
+    ADD CHECK (repair_item_id <> id);
+CREATE INDEX linked_repairs ON reconciliation_items(repair_item_id,provider_version DESC)
+    WHERE repair_item_id IS NOT NULL;
+
+ALTER TABLE orders DROP CONSTRAINT orders_status_check,
+    ADD CHECK (status IN ('created','payment_pending','paid','rejected',
+                          'technical_failure','manual_review'));
+ALTER TABLE payment_commands
+    DROP CONSTRAINT payment_commands_status_check,
+    DROP CONSTRAINT payment_commands_check,
+    ADD CHECK (status IN ('pending','processing','succeeded','rejected',
+                          'technical_failure','manual_review')),
+    ADD CHECK ((status IN ('pending','processing','manual_review')) = (completed_at IS NULL));
+DROP INDEX commands_head;
+CREATE INDEX commands_head ON payment_commands(wallet_id,sequence_no)
+    WHERE status IN ('pending','processing','manual_review');
+ALTER TABLE jobs
+    ADD COLUMN manual_retry_count integer NOT NULL DEFAULT 0 CHECK (manual_retry_count >= 0),
+    ADD COLUMN restarted_at timestamptz;
+
+-- Never guess the outcome of an old failed command during an upgrade.
+WITH blocked AS (
+    UPDATE payment_commands c SET status='manual_review'
+    FROM jobs j WHERE j.command_id=c.id AND j.status='failed' AND c.status='pending'
+    RETURNING c.order_id
+)
+UPDATE orders o SET status='manual_review' FROM blocked b
+WHERE o.id=b.order_id AND o.status='payment_pending';
+
+-- Also repair optional fields in notifications queued before the upgrade.
+UPDATE webhook_events SET snapshot=snapshot || '{"paid_at":null}'::jsonb
+WHERE NOT snapshot ? 'paid_at';
 COMMIT;

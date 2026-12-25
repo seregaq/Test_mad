@@ -26,13 +26,18 @@ const sets = {
 type Section = keyof typeof sets;
 type Row = Record<string, string | number | null | boolean | object>;
 type Data = Record<Section, Row[]>;
+const scanNames: Record<string, string> = {
+  incremental: "Изменения",
+  stuck: "Долгое ожидание",
+  full: "Полная сверка",
+};
 function title(t: Section, r: Row) {
   const id = short(String(r.id || r.event_id));
   switch (t) {
     case "payments":
       return r.email + " · #" + id;
     case "runs":
-      return "Сверка #" + id;
+      return scanNames[String(r.mode)] + " #" + id;
     case "items":
       return (
         r.kind + " · #" + short(String(r.payment_id || r.provider_payment_id))
@@ -63,7 +68,13 @@ function note(t: Section, r: Row) {
     );
   if (t === "events") return "Доставок " + r.deliveries;
   if (t === "jobs")
-    return "Попыток " + r.attempt_count + (r.has_error ? " · Ошибка" : "");
+    return (
+      "Попыток " + r.attempt_count +
+      (r.manual_retry_count ? " · Перезапусков " + r.manual_retry_count : "") +
+      (r.has_error ? " · Ошибка" : "")
+    );
+  if (t === "items" && r.repair_job_id)
+    return "Задание #" + short(String(r.repair_job_id));
   if (t === "payments")
     return (
       (r.credit_source === "reconciliation"
@@ -109,12 +120,31 @@ export default function Admin() {
   const restored = d.payments.filter(
     (p) => p.credit_source === "reconciliation",
   );
+  const blocked = d.jobs.filter((j) => j.command_status === "manual_review");
   return (
     <>
       <div className="page-title">
         <h1>Сверка платежей</h1>
       </div>
       <Notice error={error} />
+      {blocked.length > 0 && (
+        <div className="notice flex-wrap" role="alert">
+          Оплаты приостановлены. Проверьте списания по кошелькам
+          {blocked.map((job) => (
+            <button
+              key={String(job.id)}
+              className="underline"
+              onClick={() => {
+                go("jobs");
+                set("");
+                show(String(job.id));
+              }}
+            >
+              #{short(String(job.wallet_id))}
+            </button>
+          ))}
+        </div>
+      )}
       <div className="metrics grid sm:grid-cols-3 gap-3">
         <div className="card">
           <small>Всего пополнений</small>
@@ -195,9 +225,13 @@ export default function Admin() {
       {item && (
         <Modal title={sets[tab] + " · #" + short(id)} close={() => show("")}>
           {tab === "jobs" &&
-            item.kind === "pay_order" &&
+            item.command_status === "manual_review" &&
             item.status === "failed" && (
               <>
+                <p className="mb-3">
+                  Перед повтором убедитесь, что списания по заказу не было.
+                  Команда сохранит своё место в очереди.
+                </p>
                 <Notice error={retry.error} />
                 <button
                   className="btn mb-4"

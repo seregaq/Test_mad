@@ -11,7 +11,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 import httpx
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 from sqlalchemy import text
@@ -243,6 +243,50 @@ class ScanCursor(BaseModel):
     seen_id: UUID
     upper_at: AwareDatetime
     upper_id: UUID
+
+
+@internal.get("/changes")
+def changes(
+    after: int = Query(0, ge=0),
+    upper: int | None = Query(None, ge=0),
+    limit: int = Query(500, ge=1, le=5000),
+):
+    """Return each changed payment once, at its last version within a fixed journal range."""
+    with engine.connect() as db:
+        published = one(db, "SELECT last_cursor FROM change_cursor")["last_cursor"]
+        if upper is None:
+            upper = published
+        if not after <= upper <= published:
+            raise HTTPException(422, "Некорректный диапазон изменений")
+        if after == upper:
+            return {"items": [], "cursor": after, "upper": upper}
+        rows = all_rows(
+            db,
+            """SELECT e.change_no,e.snapshot FROM events e
+            WHERE e.change_no>:after AND e.change_no<=:upper
+              AND NOT EXISTS (
+                  SELECT 1 FROM events newer WHERE newer.payment_id=e.payment_id
+                  AND newer.payment_version>e.payment_version AND newer.change_no<=:upper)
+            ORDER BY e.change_no LIMIT :limit""",
+            after=after,
+            upper=upper,
+            limit=limit,
+        )
+        return {
+            "items": [r["snapshot"] for r in rows],
+            "cursor": rows[-1]["change_no"] if rows else upper,
+            "upper": upper,
+        }
+
+
+@internal.post("/lookup")
+def lookup(merchant_ids: list[UUID]):
+    """Batch lookup for the store's old pending payments."""
+    if not 1 <= len(merchant_ids) <= 500:
+        raise HTTPException(422, "Ожидается от 1 до 500 идентификаторов")
+    with engine.connect() as db:
+        rows = all_rows(db, LATEST + " WHERE p.merchant_payment_id=ANY(:ids)", ids=merchant_ids)
+        return [r["snapshot"] for r in rows]
 
 
 @internal.get("/scan")

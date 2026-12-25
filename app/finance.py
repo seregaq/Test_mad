@@ -37,22 +37,36 @@ def post(db, w, amount, payment=None, order=None):
     )
 
 
-def pay(db, j):
-    c = one(db, "SELECT wallet_id,order_id FROM payment_commands WHERE id=:id", id=j["command_id"])
+def lock_command(db, command_id):
+    """Lock in registration order, including for failure handling and manual requeue."""
+    c = one(db, "SELECT wallet_id,order_id FROM payment_commands WHERE id=:id", id=command_id)
     w = c["wallet_id"]
     wallet = lock_wallet(db, w)
     target = one(db, "SELECT * FROM orders WHERE id=:id FOR UPDATE", id=c["order_id"])
     cmd = one(
         db,
-        """SELECT * FROM payment_commands WHERE wallet_id=:w AND status='pending'
+        """SELECT * FROM payment_commands WHERE wallet_id=:w
+        AND status IN ('pending','processing','manual_review')
         ORDER BY sequence_no LIMIT 1 FOR UPDATE""",
         w=w,
     )
-    if not cmd or cmd["id"] != j["command_id"] or target["status"] != "payment_pending":
+    debit = one(db, "SELECT entry_no FROM ledger_entries WHERE order_id=:id", id=target["id"])
+    return wallet, target, cmd, debit
+
+
+def pay(db, j):
+    wallet, target, cmd, debit = lock_command(db, j["command_id"])
+    if (
+        not cmd
+        or cmd["id"] != j["command_id"]
+        or cmd["status"] != "processing"
+        or target["status"] != "payment_pending"
+        or debit
+    ):
         raise RuntimeError("Stale command or invalid FIFO position")
     enough = wallet["balance_cents"] >= cmd["amount_cents"]
     if enough:
-        post(db, w, cmd["amount_cents"], order=target["id"])
+        post(db, wallet["id"], cmd["amount_cents"], order=target["id"])
     execute(
         db,
         """UPDATE orders SET status=:st,paid_at=CASE WHEN :ok THEN clock_timestamp() END WHERE id=:id""",
@@ -187,13 +201,24 @@ def finalize_run(db, run):
 
 def handle_source(db, j):
     webhook = j["kind"] == "webhook"
-    src = (
-        one(db, "SELECT * FROM webhook_events WHERE event_id=:id", id=j["event_id"])
-        if webhook
-        else one(db, "SELECT * FROM reconciliation_items WHERE id=:id", id=j["item_id"])
-    )
+    if webhook:
+        src = one(db, "SELECT * FROM webhook_events WHERE event_id=:id", id=j["event_id"])
+        snapshot = src["snapshot"]
+    else:
+        src = one(db, "SELECT * FROM reconciliation_items WHERE id=:id FOR UPDATE", id=j["item_id"])
+        # A newer version can arrive while the only repair job is queued. The
+        # scheduler locks this same owner before linking another observation.
+        newer = one(
+            db,
+            """SELECT snapshot FROM reconciliation_items
+            WHERE repair_item_id=:id AND provider_version>:version
+            ORDER BY provider_version DESC LIMIT 1""",
+            id=j["item_id"],
+            version=src["provider_version"],
+        )
+        snapshot = (newer or src)["snapshot"]
     p = lock_payment(db, src["payment_id"])
-    action = apply_snapshot(db, p, src["snapshot"], "webhook" if webhook else "reconciliation")
+    action = apply_snapshot(db, p, snapshot, "webhook" if webhook else "reconciliation")
     if webhook:
         execute(
             db,

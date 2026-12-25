@@ -31,7 +31,8 @@ from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 
 from .contracts import Hook
-from .db import engine, one
+from .db import engine, execute, one
+from .finance import lock_command
 
 log = logging.getLogger(__name__)
 FEE_BPS = int(os.getenv("FEE_BPS", "0"))
@@ -449,6 +450,13 @@ def dashboard(user: User):
             raise HTTPException(409, "Кошелёк не создан")
         return {
             "wallet": dict(wallet),
+            "payments_blocked": bool(
+                one(
+                    db,
+                    "SELECT 1 FROM payment_commands WHERE wallet_id=:w AND status='manual_review' LIMIT 1",
+                    w=w,
+                )
+            ),
             "payments": many(
                 db,
                 "SELECT * FROM payments WHERE wallet_id=:w ORDER BY created_at DESC,id",
@@ -492,14 +500,21 @@ def admin(user: User):
                 db,
                 "SELECT * FROM reconciliation_runs ORDER BY started_at DESC LIMIT 100",
             ),
-            "items": many(db, "SELECT * FROM reconciliation_items ORDER BY detected_at DESC"),
+            "items": many(
+                db,
+                """SELECT i.*,j.id AS repair_job_id FROM reconciliation_items i
+                LEFT JOIN jobs j ON j.item_id=coalesce(i.repair_item_id,i.id)
+                ORDER BY i.detected_at DESC""",
+            ),
             "events": many(db, "SELECT * FROM webhook_events ORDER BY received_at DESC"),
             "jobs": many(
                 db,
-                """SELECT id,kind,event_id,command_id,item_id,refund_id,payment_id,status,available_at,
-                attempt_count,lease_version,lease_until,created_at,completed_at,
-                (last_error IS NOT NULL) AS has_error
-                FROM jobs ORDER BY created_at DESC""",
+                """SELECT j.id,j.kind,j.event_id,j.command_id,j.item_id,j.refund_id,j.payment_id,
+                j.status,j.available_at,j.attempt_count,j.manual_retry_count,j.restarted_at,
+                j.lease_version,j.lease_until,j.created_at,j.completed_at,
+                (j.last_error IS NOT NULL) AS has_error,c.status AS command_status,c.wallet_id
+                FROM jobs j LEFT JOIN payment_commands c ON c.id=j.command_id
+                ORDER BY j.created_at DESC""",
             ),
             "refunds": many(db, "SELECT * FROM refunds ORDER BY created_at DESC"),
             "commands": many(db, "SELECT * FROM payment_commands ORDER BY created_at DESC"),
@@ -514,38 +529,36 @@ def retry_payment(job_id: UUID, user: User):
     with engine.begin() as db:
         target = one(
             db,
-            """SELECT c.id,c.wallet_id,c.order_id FROM jobs j
-            JOIN payment_commands c ON c.id=j.command_id WHERE j.kind='pay_order' AND j.id=:j""",
+            "SELECT command_id FROM jobs WHERE kind='pay_order' AND id=:j",
             j=job_id,
         )
         if not target:
             raise HTTPException(404, "Задание оплаты не найдено")
-        one(db, "SELECT id FROM wallets WHERE id=:w FOR UPDATE", w=target["wallet_id"])
-        order = one(db, "SELECT status FROM orders WHERE id=:o FOR UPDATE", o=target["order_id"])
-        head = one(
-            db,
-            """SELECT id FROM payment_commands WHERE wallet_id=:w AND status='pending'
-            ORDER BY sequence_no LIMIT 1 FOR UPDATE""",
-            w=target["wallet_id"],
-        )
-        if not head or head["id"] != target["id"] or order["status"] != "payment_pending":
-            raise HTTPException(409, "Команда не является первой ожидающей оплатой")
-        if one(
-            db,
-            "SELECT entry_no FROM ledger_entries WHERE order_id=:o",
-            o=target["order_id"],
+        _, order, head, debit = lock_command(db, target["command_id"])
+        if (
+            not head
+            or head["id"] != target["command_id"]
+            or head["status"] not in ("manual_review", "pending")
+            or order["status"] not in ("manual_review", "payment_pending")
         ):
+            raise HTTPException(409, "Команда не является первой ожидающей оплатой")
+        if debit:
             raise HTTPException(409, "Списание уже зарегистрировано, требуется проверка")
         job = one(
             db,
-            """UPDATE jobs SET status='retry',completed_at=NULL,available_at=clock_timestamp()
-            WHERE id=:j AND command_id=:c AND status='failed' RETURNING id,status""",
+            """UPDATE jobs SET status='retry',completed_at=NULL,available_at=clock_timestamp(),
+            last_error=NULL,attempt_count=0,manual_retry_count=manual_retry_count+1,
+            restarted_at=clock_timestamp()
+            WHERE id=:j AND command_id=:c AND status='failed'
+            RETURNING id,status,attempt_count,manual_retry_count""",
             j=job_id,
-            c=target["id"],
+            c=head["id"],
         )
         if not job:
             raise HTTPException(409, "Задание уже возобновлено или завершено")
-        log.warning("Admin %s requeued job %s for command %s", user["id"], job_id, target["id"])
+        execute(db, "UPDATE payment_commands SET status='pending' WHERE id=:c", c=head["id"])
+        execute(db, "UPDATE orders SET status='payment_pending' WHERE id=:o", o=order["id"])
+        log.warning("Admin %s requeued job %s for command %s", user["id"], job_id, head["id"])
         return dict(job)
 
 
@@ -555,8 +568,6 @@ def accept_hook(raw: bytes):
     except ValidationError:
         raise HTTPException(422, "Некорректное уведомление")
     with engine.begin() as db:
-        # Keep the original payload. A later delivery may be bytewise different
-        # while containing exactly the same JSON object.
         inserted = one(
             db,
             """INSERT INTO webhook_events(event_id,provider_payment_id,merchant_payment_id,
@@ -567,19 +578,22 @@ def accept_hook(raw: bytes):
             external=ev.provider_payment_id,
             merchant=ev.merchant_payment_id,
             version=ev.version,
-            payload=raw.decode(),
+            payload=ev.model_dump_json(),
         )
         if not inserted:
+            # Pre-upgrade snapshots may use another ISO offset or omit optional fields.
+            previous = one(
+                db, "SELECT snapshot FROM webhook_events WHERE event_id=:event", event=ev.event_id
+            )
+            if Hook.model_validate(previous["snapshot"]) != ev:
+                log.warning("Conflicting webhook payload, event_id=%s", ev.event_id)
+                raise HTTPException(409, "Содержимое уведомления изменилось")
             row = one(
                 db,
                 """UPDATE webhook_events SET deliveries=deliveries+1,last_received_at=clock_timestamp()
-                WHERE event_id=:event AND snapshot=CAST(:payload AS jsonb) RETURNING deliveries""",
+                WHERE event_id=:event RETURNING deliveries""",
                 event=ev.event_id,
-                payload=raw.decode(),
             )
-            if not row:
-                log.warning("Conflicting webhook payload, event_id=%s", ev.event_id)
-                raise HTTPException(409, "Содержимое уведомления изменилось")
             return {"result": "duplicate", "deliveries": row["deliveries"]}
         if not inserted["payment_id"]:
             db.execute(

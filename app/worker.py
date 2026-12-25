@@ -9,9 +9,12 @@ from uuid import UUID, uuid4
 import httpx
 
 from .db import engine, execute, one
-from .finance import apply_snapshot, finalize_run, handle_source, lock_payment, pay
+from .finance import apply_snapshot, finalize_run, handle_source, lock_command, lock_payment, pay
 
+log = logging.getLogger(__name__)
 LEASE = int(os.getenv("LEASE_SECONDS", "30"))
+MAX_ATTEMPTS = 8
+PAYMENT_WAIT = max(1, int(os.getenv("PAYMENT_WAIT_SECONDS", "300")))
 CLIENT = httpx.Client(
     base_url=os.environ["OPERATOR_URL"] + "/internal/",
     headers={"X-Secret": os.environ["WEBHOOK_SECRET"]},
@@ -21,11 +24,13 @@ CLIENT = httpx.Client(
 CLAIM = """
 WITH candidate AS (
  SELECT j.id FROM jobs j LEFT JOIN payment_commands c ON c.id=j.command_id
- WHERE ((j.status IN ('pending','retry') AND j.available_at<=clock_timestamp())
+ WHERE ((j.status IN ('pending','retry') AND (j.available_at<=clock_timestamp()
+           OR (j.kind='pay_order' AND COALESCE(j.restarted_at,j.created_at)
+               <=now()-make_interval(secs=>:wait))))
       OR (j.status='processing' AND j.lease_until<=clock_timestamp()))
- AND (j.kind<>'pay_order' OR (c.status='pending' AND NOT EXISTS (
+ AND (j.kind<>'pay_order' OR (c.status IN ('pending','processing') AND NOT EXISTS (
    SELECT 1 FROM payment_commands h WHERE h.wallet_id=c.wallet_id
-   AND h.status='pending' AND h.sequence_no<c.sequence_no)))
+   AND h.status IN ('pending','processing','manual_review') AND h.sequence_no<c.sequence_no)))
  AND (j.kind<>'cancel_payment' OR NOT EXISTS (
     SELECT 1 FROM jobs x WHERE x.payment_id=j.payment_id AND x.kind='create_payment'
     AND x.status NOT IN ('completed','failed')))
@@ -33,7 +38,8 @@ WITH candidate AS (
 )
 UPDATE jobs j SET status='processing', lease_owner=:worker, lease_version=lease_version+1,
  lease_until=clock_timestamp()+make_interval(secs=>:seconds),attempt_count=attempt_count+1
-FROM candidate WHERE j.id=candidate.id RETURNING j.*
+FROM candidate WHERE j.id=candidate.id RETURNING j.*,
+ COALESCE(j.restarted_at,j.created_at)<=now()-make_interval(secs=>:wait) AS overdue
 """
 
 
@@ -41,9 +47,21 @@ class LostLease(Exception):
     pass
 
 
+class PaymentRolledBack(Exception):
+    """The payment failed before COMMIT and rollback succeeded."""
+
+
 def claim():
     with engine.begin() as db:
-        return one(db, CLAIM, worker=uuid4(), seconds=LEASE)
+        job = one(db, CLAIM, worker=uuid4(), seconds=LEASE, wait=PAYMENT_WAIT)
+        if job and job["command_id"]:
+            execute(
+                db,
+                """UPDATE payment_commands SET status='processing'
+                WHERE id=:id AND status='pending'""",
+                id=job["command_id"],
+            )
+        return job
 
 
 def finish(db, j, state="completed", error=None, delay=0):
@@ -83,22 +101,22 @@ def external(j):
             return p, None
         response = CLIENT.post(
             "payments",
-            json=dict(merchant_payment_id=pid, amount_cents=p["amount_cents"], currency="USD"),
+            json={"merchant_payment_id": pid, "amount_cents": p["amount_cents"], "currency": "USD"},
         )
     elif kind == "cancel_payment":
         response = CLIENT.post(
-            f"payments/{pid}/cancel", json=dict(cancel_request_id=str(p["cancel_request_id"]))
+            f"payments/{pid}/cancel", json={"cancel_request_id": str(p["cancel_request_id"])}
         )
         if response.status_code == 404 and p["provider_payment_id"] is None:
             return p, None
     else:
         response = CLIENT.post(
             "refunds",
-            json=dict(
-                merchant_refund_id=str(p["rid"]),
-                provider_payment_id=str(p["provider_payment_id"]),
-                amount_cents=p["amount_cents"],
-            ),
+            json={
+                "merchant_refund_id": str(p["rid"]),
+                "provider_payment_id": str(p["provider_payment_id"]),
+                "amount_cents": p["amount_cents"],
+            },
         )
     return p, response.raise_for_status().json()
 
@@ -109,7 +127,16 @@ def perform(j):
         original, s = external(j)
     with engine.begin() as db:
         if kind == "pay_order":
-            pay(db, j)
+            if j["overdue"] or j["attempt_count"] > MAX_ATTEMPTS:
+                payment_error(db, j, "Превышен срок ожидания или лимит попыток", rolled_back=True)
+                return
+            try:
+                pay(db, j)
+            except Exception as exc:
+                # Exceptions during rollback or the later COMMIT are not proof
+                # of a rollback. They must take the manual-review path.
+                db.rollback()
+                raise PaymentRolledBack(str(exc)) from exc
         elif kind in ("webhook", "repair"):
             handle_source(db, j)
         elif s:
@@ -128,19 +155,52 @@ def perform(j):
                     id=j["refund_id"],
                 )
                 execute(db, "UPDATE payments SET status='refunded' WHERE id=:id", id=p["id"])
-            elif s["status"] != "succeeded" or p["cancel_request_id"]:
-                if apply_snapshot(db, p, s, None) == "review":
-                    raise RuntimeError("Unexpected external response")
+            elif (s["status"] != "succeeded" or p["cancel_request_id"]) and apply_snapshot(
+                db, p, s, None
+            ) == "review":
+                raise RuntimeError("Unexpected external response")
             # If a retry of create discovers success, the webhook or scanner owns the credit.
         finish(db, j)
+
+
+def payment_error(db, j, error, *, rolled_back):
+    wallet, order, cmd, debit = lock_command(db, j["command_id"])
+    if not cmd or cmd["id"] != j["command_id"] or cmd["status"] != "processing":
+        raise LostLease()
+    if not rolled_back or debit or order["status"] != "payment_pending":
+        status = "manual_review"
+        log.error("Оплаты кошелька %s заблокированы, задание %s", wallet["id"], j["id"])
+    elif j["overdue"] or j["attempt_count"] >= MAX_ATTEMPTS:
+        status = "technical_failure"
+    else:
+        status = "pending"
+    execute(
+        db,
+        """UPDATE payment_commands SET status=:status,
+        completed_at=CASE WHEN :status='technical_failure' THEN clock_timestamp() END
+        WHERE id=:id""",
+        status=status,
+        id=cmd["id"],
+    )
+    if status != "pending" and order["status"] == "payment_pending":
+        execute(db, "UPDATE orders SET status=:s WHERE id=:id", s=status, id=order["id"])
+    # The lease fence also covers the command and order changes above.
+    finish(db, j, "retry" if status == "pending" else "failed", error, backoff(j))
+
+
+def backoff(j):
+    return min(60, 2 ** min(6, j["attempt_count"] - 1)) + random.random()
 
 
 def retry(j, exc):
     external_error = isinstance(exc, httpx.HTTPError) and (
         not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code >= 500
     )
-    dead = j["attempt_count"] >= 8 and not external_error
+    dead = j["attempt_count"] >= MAX_ATTEMPTS and not external_error
     with engine.begin() as db:
+        if j["kind"] == "pay_order":
+            payment_error(db, j, str(exc)[:400], rolled_back=isinstance(exc, PaymentRolledBack))
+            return
         if dead and j["item_id"]:
             item = one(
                 db,
@@ -161,7 +221,7 @@ def retry(j, exc):
             j,
             "failed" if dead else "retry",
             str(exc)[:400],
-            min(60, 2 ** min(6, j["attempt_count"] - 1)) + random.random(),
+            backoff(j),
         )
 
 
@@ -178,12 +238,12 @@ def main():
             except LostLease:
                 raise
             except Exception as exc:
-                logging.exception("job %s", job["id"])
+                log.exception("job %s", job["id"])
                 retry(job, exc)
         except LostLease:
-            logging.warning("Lease expired. Transaction rolled back.")
+            log.warning("Lease expired. Transaction rolled back.")
         except Exception:
-            logging.exception("Worker error")
+            log.exception("Worker error")
             time.sleep(1)
 
 
