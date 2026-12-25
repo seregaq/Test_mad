@@ -66,6 +66,7 @@ type Entry = {
   posted_at: string;
 };
 type Data = {
+  payments_blocked: boolean;
   wallet: { balance_cents: number };
   payments: Payment[];
   orders: Order[];
@@ -160,6 +161,14 @@ function Details({ p }: { p: Payment }) {
     </>
   );
 }
+const orderResult: Record<string, string> = {
+  rejected: "Недостаточно средств. Чтобы повторить покупку, оформите новый заказ.",
+  paid: "Заказ оплачен с баланса кошелька.",
+  technical_failure:
+    "Из-за технического сбоя оплатить заказ не удалось. Средства не списаны. Для повторной покупки оформите новый заказ.",
+  manual_review:
+    "Администратор проверяет результат списания. Дождитесь решения, прежде чем повторять покупку.",
+};
 function OrderDetails({
   o,
   balance,
@@ -233,11 +242,8 @@ function OrderDetails({
         )
       ) : (
         <p>
-          {o.status === "rejected"
-            ? "Недостаточно средств. Чтобы повторить покупку, оформите новый заказ."
-            : o.status === "paid"
-              ? "Заказ оплачен с баланса кошелька."
-              : "Запрос зарегистрирован. Ожидаем результат оплаты."}
+          {orderResult[o.status] ||
+            "Запрос зарегистрирован. Ожидаем результат оплаты."}
         </p>
       )}
     </>
@@ -411,6 +417,12 @@ export default function WalletPage({ fee }: { fee: number }) {
         </button>
       </div>
       <Notice error={error} />
+      {d.payments_blocked && (
+        <div className="notice" role="alert">
+          Администратор проверяет одну из оплат. Следующие заказы будут ждать
+          в очереди. Пополнение кошелька доступно.
+        </div>
+      )}
       <div className="summary">
         <div className="hero balance">
           <Ribbon />

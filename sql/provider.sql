@@ -64,4 +64,31 @@ CREATE TABLE deliveries (
 CREATE INDEX deliveries_history ON deliveries(event_id,created_at);
 CREATE INDEX deliveries_ready ON deliveries(available_at,id) WHERE status='ready';
 CREATE INDEX deliveries_expired ON deliveries(lease_until,id) WHERE status='sending';
+
+-- revision: 0002
+SET LOCAL search_path = provider, pg_catalog;
+
+-- A sequence can be committed out of order. Updating one row serializes event
+-- publication through COMMIT, and rolls back the cursor with a failed insert.
+ALTER TABLE events ADD COLUMN change_no bigint;
+WITH numbered AS (
+    SELECT id, row_number() OVER (ORDER BY occurred_at, payment_id, payment_version) AS n
+    FROM events
+)
+UPDATE events e SET change_no=n.n FROM numbered n WHERE e.id=n.id;
+
+CREATE TABLE change_cursor (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    last_cursor bigint NOT NULL CHECK (last_cursor >= 0)
+);
+INSERT INTO change_cursor(last_cursor) SELECT count(*) FROM events;
+
+CREATE FUNCTION provider.next_change_no() RETURNS bigint LANGUAGE sql VOLATILE
+AS $$
+    UPDATE provider.change_cursor SET last_cursor=last_cursor+1 RETURNING last_cursor
+$$;
+ALTER TABLE events
+    ALTER COLUMN change_no SET DEFAULT provider.next_change_no(),
+    ALTER COLUMN change_no SET NOT NULL,
+    ADD UNIQUE(change_no);
 COMMIT;
